@@ -119,18 +119,17 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
             and energy >= float(day_start_energy)
             else None
         )
-        if outdoor is not None:
-            self.history["today_outdoor_mean"] = outdoor
-        if indoor_avg is not None:
-            self.history["today_indoor_mean"] = indoor_avg
-
         room_thermal = self._update_room_thermal(now)
 
         days = self.history.get("days", [])
         model = self._fit_model(days, now.date())
         base = float(self.config.get("degree_base", 17.0))
         outdoor_today = self.history.get("today_outdoor_mean")
+        if outdoor_today is None:
+            outdoor_today = outdoor
         indoor_today = self.history.get("today_indoor_mean")
+        if indoor_today is None:
+            indoor_today = indoor_avg
         weather_dependent_kwh = None
         estimated_total_kwh = None
         if model and outdoor_today is not None:

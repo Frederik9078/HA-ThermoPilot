@@ -76,6 +76,12 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         saved = await self.store.async_load()
         if isinstance(saved, dict):
             self.history.update(saved)
+        # Remove obsolete incremental-counter fields from versions <= 0.1.x.
+        for legacy_key in (
+            "last_energy_kwh", "last_date", "day_energy_kwh",
+            "outdoor_sum", "outdoor_count", "indoor_sum", "indoor_count",
+        ):
+            self.history.pop(legacy_key, None)
         # Rebuild recent daily records from Recorder, replacing old bad totals.
         await self._async_import_history(dt_util.now())
 
@@ -187,8 +193,6 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
 
     async def _async_import_history(self, now):
         """Rebuild recent daily learning data from Home Assistant Recorder."""
-        from datetime import datetime, time
-
         energy_entity = self.config.get("energy_entity")
         entity_ids = [
             entity_id for entity_id in [

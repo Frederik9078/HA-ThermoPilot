@@ -5,6 +5,7 @@ import logging
 import math
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.recorder import history as recorder_history
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -39,9 +40,12 @@ def _energy_kwh(hass, entity_id):
     unit = (state.attributes.get("unit_of_measurement") or "").lower()
     if unit == "wh":
         return value / 1000
+    if unit == "kwh":
+        return value
     if unit == "mwh":
         return value * 1000
-    return value
+    # Reject instantaneous power (W/kW) and unknown units.
+    return None
 
 
 class ThermoPilotCoordinator(DataUpdateCoordinator):
@@ -61,13 +65,10 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         self.store = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY}_{entry.entry_id}")
         self.history = {
             "days": [],
-            "last_energy_kwh": None,
-            "last_date": None,
-            "day_energy_kwh": 0.0,
-            "outdoor_sum": 0.0,
-            "outdoor_count": 0,
-            "indoor_sum": 0.0,
-            "indoor_count": 0,
+            "day_start_energy_kwh": None,
+            "day_start_date": None,
+            "today_outdoor_mean": None,
+            "today_indoor_mean": None,
             "room_thermal": {},
         }
 
@@ -75,6 +76,8 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         saved = await self.store.async_load()
         if isinstance(saved, dict):
             self.history.update(saved)
+        # Rebuild recent daily records from Recorder, replacing old bad totals.
+        await self._async_import_history(dt_util.now())
 
     async def async_shutdown(self):
         await self.store.async_save(self.history)
@@ -100,35 +103,28 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         return_temp = _float_state(self.hass, self.config.get("return_entity"))
 
         local_date = now.date().isoformat()
-        old_date = self.history.get("last_date")
-        if old_date and old_date != local_date:
-            self._close_day(old_date)
-        self.history["last_date"] = local_date
+        if self.history.get("day_start_date") != local_date:
+            await self._async_import_history(now)
 
-        previous = self.history.get("last_energy_kwh")
-        if energy is not None and previous is not None:
-            delta = energy - previous
-            if 0 <= delta < 20:
-                self.history["day_energy_kwh"] = (
-                    float(self.history.get("day_energy_kwh", 0)) + delta
-                )
-        if energy is not None:
-            self.history["last_energy_kwh"] = energy
-
+        day_start_energy = self.history.get("day_start_energy_kwh")
+        energy_today = (
+            round(energy - float(day_start_energy), 3)
+            if energy is not None and day_start_energy is not None
+            and energy >= float(day_start_energy)
+            else None
+        )
         if outdoor is not None:
-            self.history["outdoor_sum"] = float(self.history.get("outdoor_sum", 0)) + outdoor
-            self.history["outdoor_count"] = int(self.history.get("outdoor_count", 0)) + 1
+            self.history["today_outdoor_mean"] = outdoor
         if indoor_avg is not None:
-            self.history["indoor_sum"] = float(self.history.get("indoor_sum", 0)) + indoor_avg
-            self.history["indoor_count"] = int(self.history.get("indoor_count", 0)) + 1
+            self.history["today_indoor_mean"] = indoor_avg
 
         room_thermal = self._update_room_thermal(now)
 
         days = self.history.get("days", [])
         model = self._fit_model(days, now.date())
         base = float(self.config.get("degree_base", 17.0))
-        outdoor_today = self._mean("outdoor_sum", "outdoor_count")
-        indoor_today = self._mean("indoor_sum", "indoor_count")
+        outdoor_today = self.history.get("today_outdoor_mean")
+        indoor_today = self.history.get("today_indoor_mean")
         weather_dependent_kwh = None
         estimated_total_kwh = None
         if model and outdoor_today is not None:
@@ -152,7 +148,7 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         accuracy = self._calculate_accuracy(days, now.date())
         data = {
             "energy_total_kwh": energy,
-            "energy_today_kwh": round(float(self.history.get("day_energy_kwh", 0)), 3),
+            "energy_today_kwh": energy_today,
             "forecast_electricity_next_24h_kwh": round(forecast_24h_kwh, 2) if forecast_24h_kwh is not None else None,
             "forecast_temperature_mean_24h": round(forecast_mean, 2) if forecast_mean is not None else None,
             "forecast_source": forecast_source,
@@ -188,6 +184,252 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         return data
 
 
+
+    async def _async_import_history(self, now):
+        """Rebuild recent daily learning data from Home Assistant Recorder."""
+        from datetime import datetime, time
+
+        energy_entity = self.config.get("energy_entity")
+        entity_ids = [
+            entity_id for entity_id in [
+                energy_entity,
+                self.config.get("outdoor_entity"),
+                self.config.get("supply_entity"),
+                self.config.get("return_entity"),
+                *(self.config.get("climate_entities") or []),
+            ] if entity_id
+        ]
+        if not energy_entity or not entity_ids:
+            return
+
+        # Home Assistant keeps detailed Recorder history for 10 days by default.
+        # The synchronous Recorder query is executed outside the event loop.
+        first_date = now.date() - timedelta(days=10)
+        start = dt_util.as_local(datetime.combine(first_date, time.min))
+        try:
+            states_by_entity = await self.hass.async_add_executor_job(
+                recorder_history.get_significant_states,
+                self.hass, start, now, entity_ids, None, True, False, False, False,
+            )
+        except Exception:
+            _LOGGER.exception("Unable to import ThermoPilot history from Recorder")
+            return
+
+        energy_samples = self._history_samples(
+            states_by_entity.get(energy_entity, []), energy=True
+        )
+        if not energy_samples:
+            _LOGGER.warning("No usable energy history found for %s", energy_entity)
+            return
+
+        existing_days = [
+            day for day in self.history.get("days", [])
+            if day.get("date", "") < first_date.isoformat()
+        ]
+        imported_days = []
+        current_date = first_date
+        while current_date < now.date():
+            day_start = dt_util.as_local(datetime.combine(current_date, time.min))
+            day_end = day_start + timedelta(days=1)
+            start_value = self._history_value_at(energy_samples, day_start.timestamp())
+            end_value = self._history_value_at(energy_samples, day_end.timestamp())
+            outdoor_mean = self._history_time_mean(
+                states_by_entity.get(self.config.get("outdoor_entity"), []),
+                day_start.timestamp(), day_end.timestamp(),
+                lambda state: self._state_float(state),
+            )
+            if (
+                start_value is not None and end_value is not None
+                and end_value >= start_value and outdoor_mean is not None
+            ):
+                row = {
+                    "date": current_date.isoformat(),
+                    "energy_kwh": round(end_value - start_value, 3),
+                    "outdoor_mean": round(outdoor_mean, 2),
+                    "data_source": "home_assistant_recorder",
+                }
+                for key, config_key in (
+                    ("supply_mean", "supply_entity"),
+                    ("return_mean", "return_entity"),
+                ):
+                    entity_id = self.config.get(config_key)
+                    if entity_id:
+                        mean = self._history_time_mean(
+                            states_by_entity.get(entity_id, []),
+                            day_start.timestamp(), day_end.timestamp(),
+                            lambda state: self._state_float(state),
+                        )
+                        if mean is not None:
+                            row[key] = round(mean, 2)
+
+                room_means = []
+                heating_hours = 0.0
+                for climate_id in self.config.get("climate_entities", []):
+                    climate_states = states_by_entity.get(climate_id, [])
+                    room_mean = self._history_time_mean(
+                        climate_states, day_start.timestamp(), day_end.timestamp(),
+                        lambda state: self._attribute_float(state, "current_temperature"),
+                    )
+                    if room_mean is not None:
+                        room_means.append(room_mean)
+                    heating_hours += self._history_time_mean(
+                        climate_states, day_start.timestamp(), day_end.timestamp(),
+                        self._climate_heating_value,
+                    ) or 0.0
+                if room_means:
+                    row["indoor_mean"] = round(sum(room_means) / len(room_means), 2)
+                if self.config.get("climate_entities"):
+                    row["thermostat_heating_hours"] = round(heating_hours, 2)
+                    row["room_count"] = len(room_means)
+                imported_days.append(row)
+            current_date += timedelta(days=1)
+
+        self.history["days"] = (existing_days + imported_days)[-730:]
+        today_start = dt_util.as_local(
+            datetime.combine(now.date(), time.min)
+        ).timestamp()
+        self.history["day_start_date"] = now.date().isoformat()
+        self.history["day_start_energy_kwh"] = self._history_value_at(
+            energy_samples, today_start
+        )
+        self.history["today_outdoor_mean"] = self._history_time_mean(
+            states_by_entity.get(self.config.get("outdoor_entity"), []),
+            today_start, now.timestamp(),
+            lambda state: self._state_float(state),
+        )
+        room_means_today = []
+        for climate_id in self.config.get("climate_entities", []):
+            value = self._history_time_mean(
+                states_by_entity.get(climate_id, []),
+                today_start, now.timestamp(),
+                lambda state: self._attribute_float(state, "current_temperature"),
+            )
+            if value is not None:
+                room_means_today.append(value)
+        self.history["today_indoor_mean"] = (
+            sum(room_means_today) / len(room_means_today)
+            if room_means_today else None
+        )
+        self.history["history_imported_at"] = now.isoformat()
+        self.history["history_import_days"] = len(imported_days)
+        self.history["history_import_start"] = first_date.isoformat()
+        _LOGGER.info("ThermoPilot imported %s daily records from Recorder", len(imported_days))
+
+    @staticmethod
+    def _history_samples(states, energy=False):
+        samples = []
+        for state in states:
+            timestamp = state.last_updated or state.last_changed
+            if timestamp is None:
+                continue
+            try:
+                value = (
+                    ThermoPilotCoordinator._energy_state_kwh(state)
+                    if energy else float(state.state)
+                )
+                if value is None or not math.isfinite(value):
+                    continue
+                samples.append((timestamp.timestamp(), value, state))
+            except (TypeError, ValueError):
+                continue
+        return sorted(samples, key=lambda item: item[0])
+
+    @staticmethod
+    def _energy_state_kwh(state):
+        unit = str(state.attributes.get("unit_of_measurement", "")).lower()
+        if unit == "wh":
+            return float(state.state) / 1000.0
+        if unit == "kwh":
+            return float(state.state)
+        if unit == "mwh":
+            return float(state.state) * 1000.0
+        return None
+
+    @staticmethod
+    def _history_value_at(samples, timestamp):
+        previous = None
+        for sample in samples:
+            if sample[0] > timestamp:
+                break
+            previous = sample
+        if previous is None or timestamp - previous[0] > 6 * 3600:
+            return None
+        return previous[1]
+
+    @staticmethod
+    def _state_float(state):
+        try:
+            value = float(state.state)
+            return value if math.isfinite(value) else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _attribute_float(state, attribute):
+        try:
+            value = float(state.attributes.get(attribute))
+            return value if math.isfinite(value) else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _climate_heating_value(state):
+        action = str(state.attributes.get("hvac_action", "")).lower()
+        if action:
+            return 1.0 if action == "heating" else 0.0
+        current = ThermoPilotCoordinator._attribute_float(state, "current_temperature")
+        target = ThermoPilotCoordinator._attribute_float(state, "temperature")
+        return 1.0 if (
+            current is not None and target is not None
+            and state.state.lower() != "off" and target > current + 0.2
+        ) else 0.0
+
+    @staticmethod
+    def _history_time_mean(states, start_ts, end_ts, value_getter):
+        """Calculate a time-weighted mean from recorded state changes."""
+        samples = []
+        for state in states:
+            timestamp = state.last_updated or state.last_changed
+            if timestamp is None:
+                continue
+            value = value_getter(state)
+            if value is not None and math.isfinite(value):
+                samples.append((timestamp.timestamp(), value))
+        samples.sort(key=lambda item: item[0])
+        previous = None
+        for sample in samples:
+            if sample[0] <= start_ts:
+                previous = sample
+            else:
+                break
+        if previous is None or start_ts - previous[0] > 6 * 3600:
+            return None
+        cursor = start_ts
+        weighted_total = 0.0
+        covered_seconds = 0.0
+        current_value = previous[1]
+        for timestamp, value in samples:
+            if timestamp <= start_ts:
+                continue
+            if timestamp >= end_ts:
+                break
+            duration = timestamp - cursor
+            if duration > 0:
+                if duration > 6 * 3600:
+                    return None
+                weighted_total += current_value * duration
+                covered_seconds += duration
+            cursor = timestamp
+            current_value = value
+        final_duration = end_ts - cursor
+        if final_duration > 0:
+            if final_duration > 6 * 3600:
+                return None
+            weighted_total += current_value * final_duration
+            covered_seconds += final_duration
+        if covered_seconds < (end_ts - start_ts) * 0.75:
+            return None
+        return weighted_total / covered_seconds
 
     async def _async_forecast_mean_temperature(self, now):
         """Return the mean hourly outdoor temperature forecast for the next 24h."""

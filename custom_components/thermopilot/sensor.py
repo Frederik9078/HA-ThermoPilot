@@ -121,6 +121,8 @@ class ThermoPilotSensor(CoordinatorEntity, SensorEntity):
         if self.key == "energy_today_kwh":
             return {
                 "source": self.coordinator.config.get("energy_entity"),
-                "note": "Akkumuleres fra en kumulativ energimåler. Første måleinterval efter opstart tælles ikke med.",
+                "note": "Beregnes som aktuel kumulativ energimåler minus målerstanden ved lokal midnat. Midnatsværdien hentes fra Home Assistant Recorder.",
+                "day_start_meter_kwh": self.coordinator.history.get("day_start_energy_kwh"),
+                "history_imported_at": self.coordinator.history.get("history_imported_at"),
             }
         return {"last_updated": self.coordinator.data.get("last_updated")}

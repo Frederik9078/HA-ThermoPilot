@@ -1,11 +1,13 @@
 {
   "domain": "thermopilot",
   "name": "ThermoPilot",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "documentation": "https://github.com/Frederik9078/HA-ThermoPilot",
   "issue_tracker": "https://github.com/Frederik9078/HA-ThermoPilot/issues",
   "requirements": [],
-  "dependencies": [],
+  "dependencies": [
+    "recorder"
+  ],
   "codeowners": [
     "Frederik9078"
   ],

@@ -204,8 +204,11 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
 
         # Home Assistant keeps detailed Recorder history for 10 days by default.
         # The synchronous Recorder query is executed outside the event loop.
-        first_date = now.date() - timedelta(days=10)
-        start = dt_util.as_local(datetime.combine(first_date, time.min))
+        local_now = dt_util.as_local(now)
+        today_start_dt = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        first_start_dt = today_start_dt - timedelta(days=10)
+        first_date = first_start_dt.date()
+        start = first_start_dt
         try:
             states_by_entity = await self.hass.async_add_executor_job(
                 recorder_history.get_significant_states,
@@ -229,7 +232,7 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         imported_days = []
         current_date = first_date
         while current_date < now.date():
-            day_start = dt_util.as_local(datetime.combine(current_date, time.min))
+            day_start = first_start_dt + timedelta(days=(current_date - first_date).days)
             day_end = day_start + timedelta(days=1)
             start_value = self._history_value_at(energy_samples, day_start.timestamp())
             end_value = self._history_value_at(energy_samples, day_end.timestamp())
@@ -285,9 +288,7 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
             current_date += timedelta(days=1)
 
         self.history["days"] = (existing_days + imported_days)[-730:]
-        today_start = dt_util.as_local(
-            datetime.combine(now.date(), time.min)
-        ).timestamp()
+        today_start = today_start_dt.timestamp()
         self.history["day_start_date"] = now.date().isoformat()
         self.history["day_start_energy_kwh"] = self._history_value_at(
             energy_samples, today_start
@@ -577,26 +578,6 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         if count <= 0:
             return None
         return round(float(self.history.get(sum_key, 0)) / count, 2)
-
-    def _close_day(self, day):
-        count = int(self.history.get("outdoor_count", 0))
-        outdoor_mean = (
-            float(self.history.get("outdoor_sum", 0)) / count if count else None
-        )
-        energy = float(self.history.get("day_energy_kwh", 0))
-        if outdoor_mean is not None:
-            self.history.setdefault("days", []).append({
-                "date": day,
-                "energy_kwh": round(energy, 3),
-                "outdoor_mean": round(outdoor_mean, 2),
-            })
-            self.history["days"] = self.history["days"][-730:]
-        self.history["day_energy_kwh"] = 0.0
-        self.history["outdoor_sum"] = 0.0
-        self.history["outdoor_count"] = 0
-        self.history["indoor_sum"] = 0.0
-        self.history["indoor_count"] = 0
-
 
     def _calculate_accuracy(self, days, reference_date):
         """Backtest recent daily predictions without training on the target day.

@@ -111,6 +111,7 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         local_date = now.date().isoformat()
         if self.history.get("day_start_date") != local_date:
             await self._async_import_history(now)
+        self._update_today_outdoor_average(now, outdoor)
 
         day_start_energy = self.history.get("day_start_energy_kwh")
         energy_today = (
@@ -337,6 +338,18 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
             today_start, now.timestamp(),
             lambda state: self._state_float(state),
         )
+        today_seconds = max(0.0, now.timestamp() - today_start)
+        today_mean = self.history["today_outdoor_mean"]
+        self.history["today_outdoor_weighted_sum"] = (
+            today_mean * today_seconds if today_mean is not None else 0.0
+        )
+        self.history["today_outdoor_weighted_seconds"] = (
+            today_seconds if today_mean is not None else 0.0
+        )
+        self.history["today_outdoor_last_value"] = _float_state(
+            self.hass, self.config.get("outdoor_entity")
+        )
+        self.history["today_outdoor_last_ts"] = now.timestamp()
         room_means_today = []
         for climate_id in self.config.get("climate_entities", []):
             value = self._history_time_mean(
@@ -354,6 +367,31 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         self.history["history_import_days"] = len(imported_days)
         self.history["history_import_start"] = first_date.isoformat()
         _LOGGER.info("ThermoPilot imported %s daily records from Recorder", len(imported_days))
+
+    def _update_today_outdoor_average(self, now, outdoor):
+        """Maintain a time-weighted outdoor mean using the latest sample."""
+        previous_ts = self.history.get("today_outdoor_last_ts")
+        previous_value = self.history.get("today_outdoor_last_value")
+        now_ts = now.timestamp()
+        if previous_ts is not None and previous_value is not None:
+            elapsed = now_ts - float(previous_ts)
+            if 0 < elapsed <= 1800:
+                self.history["today_outdoor_weighted_sum"] = (
+                    float(self.history.get("today_outdoor_weighted_sum", 0.0))
+                    + float(previous_value) * elapsed
+                )
+                self.history["today_outdoor_weighted_seconds"] = (
+                    float(self.history.get("today_outdoor_weighted_seconds", 0.0))
+                    + elapsed
+                )
+        if outdoor is not None:
+            self.history["today_outdoor_last_value"] = outdoor
+        self.history["today_outdoor_last_ts"] = now_ts
+        seconds = float(self.history.get("today_outdoor_weighted_seconds", 0.0))
+        if seconds > 0:
+            self.history["today_outdoor_mean"] = (
+                float(self.history.get("today_outdoor_weighted_sum", 0.0)) / seconds
+            )
 
     @staticmethod
     def _history_samples(states, energy=False):

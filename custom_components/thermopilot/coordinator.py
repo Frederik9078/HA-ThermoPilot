@@ -139,23 +139,62 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
                 0.0, model["slope"] * degree_days + model["intercept"]
             )
 
-        # Prefer an hourly forecast from the configured HA weather entity.
-        forecast_mean = await self._async_forecast_mean_temperature(now)
-        forecast_source = "weather_forecast" if forecast_mean is not None else "current_outdoor_temperature"
-        forecast_temperature = forecast_mean if forecast_mean is not None else outdoor
-        forecast_24h_kwh = None
-        if model and forecast_temperature is not None:
-            forecast_degree_days = max(0.0, base - forecast_temperature)
-            forecast_24h_kwh = max(
-                0.0, model["slope"] * forecast_degree_days + model["intercept"]
-            )
+        # Fetch hourly forecasts once per update; derive calendar-day estimates.
+        hourly = await self._async_hourly_forecasts(now)
+        today_forecast_mean = self._forecast_day_mean(hourly, now.date(), now)
+        from datetime import timedelta as _timedelta
+        tomorrow_forecast_mean = self._forecast_day_mean(hourly, now.date() + _timedelta(days=1), now)
+        forecast_source = "weather_forecast" if hourly else "current_outdoor_temperature"
 
-        accuracy = self._calculate_accuracy(days, now.date())
+        # Learn systematic forecast/consumption bias from completed day-ahead predictions.
+        self._evaluate_saved_forecasts(days)
+        correction = self._learn_forecast_correction()
+        predicted_today = None
+        predicted_tomorrow = None
+        if model:
+            observed_today = outdoor_today if outdoor_today is not None else outdoor
+            if observed_today is not None and today_forecast_mean is not None:
+                # Blend observed temperature so far with forecast for remaining hours.
+                local_now = dt_util.as_local(now)
+                elapsed = max(0.0, min(24.0, local_now.hour + local_now.minute / 60.0))
+                day_mean = (
+                    observed_today * elapsed + (today_forecast_mean * (24.0 - elapsed))
+                ) / 24.0 if elapsed < 24 else observed_today
+                adjusted_mean = day_mean + correction["temperature_bias_c"]
+                dd = max(0.0, base - adjusted_mean)
+                predicted_today = max(0.0, model["slope"] * dd + model["intercept"])
+            elif observed_today is not None:
+                dd = max(0.0, base - observed_today)
+                predicted_today = max(0.0, model["slope"] * dd + model["intercept"])
+            if tomorrow_forecast_mean is not None:
+                dd = max(0.0, base - (tomorrow_forecast_mean + correction["temperature_bias_c"]))
+                predicted_tomorrow = max(0.0, model["slope"] * dd + model["intercept"])
+
+        if predicted_tomorrow is not None:
+            predicted_tomorrow *= correction["consumption_factor"]
+            forecast_date = (now.date() + _timedelta(days=1)).isoformat()
+            self.history.setdefault("forecast_predictions", {})[forecast_date] = {
+                "predicted_kwh": round(predicted_tomorrow, 3),
+                "forecast_temperature": round(tomorrow_forecast_mean, 2),
+                "created_at": now.isoformat(),
+            }
+        if predicted_today is not None:
+            predicted_today *= correction["consumption_factor"]
+        # Never show a forecast below energy already consumed today.
+        expected_today = max(energy_today or 0.0, predicted_today) if predicted_today is not None else None
+        accuracy = self._forecast_accuracy()
         data = {
             "energy_total_kwh": energy,
             "energy_today_kwh": energy_today,
-            "forecast_electricity_next_24h_kwh": round(forecast_24h_kwh, 2) if forecast_24h_kwh is not None else None,
-            "forecast_temperature_mean_24h": round(forecast_mean, 2) if forecast_mean is not None else None,
+            "forecast_electricity_next_24h_kwh": round(predicted_tomorrow, 2) if predicted_tomorrow is not None else None,
+            "forecast_temperature_mean_24h": round(tomorrow_forecast_mean, 2) if tomorrow_forecast_mean is not None else None,
+            "expected_electricity_today_kwh": round(expected_today, 2) if expected_today is not None else None,
+            "expected_electricity_tomorrow_kwh": round(predicted_tomorrow, 2) if predicted_tomorrow is not None else None,
+            "forecast_accuracy_30d": accuracy["accuracy_percent"],
+            "forecast_accuracy_samples_30d": accuracy["samples"],
+            "forecast_accuracy_mean_error_percent_30d": accuracy["mean_error_percent"],
+            "forecast_temperature_bias_c": correction["temperature_bias_c"],
+            "forecast_consumption_factor": correction["consumption_factor"],
             "forecast_source": forecast_source,
             "outdoor_temperature": outdoor,
             "outdoor_average_today": outdoor_today,
@@ -178,9 +217,6 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
             "model_slope": model["slope"] if model else None,
             "model_intercept": model["intercept"] if model else None,
             "model_days": len(days),
-            "model_accuracy_30d": accuracy["accuracy_percent"],
-            "model_accuracy_samples_30d": accuracy["samples"],
-            "model_accuracy_mean_error_percent_30d": accuracy["mean_error_percent"],
             "model_status": "Klar" if model else f"Indsamler data ({len(days)}/5 dage)",
             "last_updated": now.isoformat(),
         }
@@ -434,6 +470,115 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         if covered_seconds < (end_ts - start_ts) * 0.75:
             return None
         return weighted_total / covered_seconds
+
+    async def _async_hourly_forecasts(self, now):
+        """Fetch hourly weather forecasts from the configured weather entity."""
+        entity_id = self.config.get("weather_entity")
+        if not entity_id:
+            return []
+        try:
+            response = await self.hass.services.async_call(
+                "weather", "get_forecasts",
+                {"entity_id": entity_id, "type": "hourly"},
+                blocking=True, return_response=True,
+            )
+        except Exception as err:
+            _LOGGER.debug("Unable to fetch hourly weather forecast: %s", err)
+            return []
+        result = (response or {}).get(entity_id, {})
+        forecasts = []
+        for item in result.get("forecast", []):
+            forecast_time = dt_util.parse_datetime(item.get("datetime"))
+            try:
+                temperature = float(item.get("temperature"))
+            except (TypeError, ValueError):
+                continue
+            if forecast_time is None or not math.isfinite(temperature):
+                continue
+            if forecast_time.tzinfo is None:
+                forecast_time = forecast_time.replace(tzinfo=now.tzinfo)
+            forecasts.append((dt_util.as_local(forecast_time), temperature))
+        return sorted(forecasts, key=lambda item: item[0])
+
+    @staticmethod
+    def _forecast_day_mean(hourly, target_date, now):
+        """Mean forecast temperature for a local calendar day."""
+        values = [
+            temp for timestamp, temp in hourly
+            if timestamp.date() == target_date
+            and (target_date != dt_util.as_local(now).date() or timestamp >= dt_util.as_local(now))
+        ]
+        # For today the mean is only for remaining hours; callers blend it with
+        # the observed mean so far. Require at least 3 hourly points.
+        if len(values) < 3:
+            return None
+        return sum(values) / len(values)
+
+    def _evaluate_saved_forecasts(self, days):
+        predictions = self.history.setdefault("forecast_predictions", {})
+        actual_by_date = {row.get("date"): row for row in days}
+        for forecast_date, prediction in list(predictions.items()):
+            if prediction.get("evaluated") or forecast_date not in actual_by_date:
+                continue
+            row = actual_by_date[forecast_date]
+            try:
+                actual = float(row["energy_kwh"])
+                predicted = float(prediction["predicted_kwh"])
+                actual_temp = float(row["outdoor_mean"])
+                forecast_temp = float(prediction["forecast_temperature"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if actual <= 0 or predicted <= 0:
+                continue
+            prediction["actual_kwh"] = actual
+            prediction["actual_temperature"] = actual_temp
+            prediction["error_percent"] = (predicted - actual) / actual * 100.0
+            prediction["temperature_error_c"] = actual_temp - forecast_temp
+            prediction["evaluated"] = True
+        # Keep a bounded record; the learning uses only recent completed days.
+        if len(predictions) > 90:
+            for key in sorted(predictions)[:-90]:
+                predictions.pop(key, None)
+
+    def _learn_forecast_correction(self):
+        completed = [
+            item for item in self.history.get("forecast_predictions", {}).values()
+            if item.get("evaluated")
+        ][-30:]
+        if not completed:
+            return {"temperature_bias_c": 0.0, "consumption_factor": 1.0}
+        # Exponential smoothing limits the impact of an unusual single day.
+        temp_errors = [float(item["temperature_error_c"]) for item in completed[-14:]]
+        ratios = [
+            float(item["actual_kwh"]) / float(item["predicted_kwh"])
+            for item in completed[-14:]
+            if float(item.get("predicted_kwh", 0)) > 0
+        ]
+        temp_bias = sum(temp_errors) / len(temp_errors) if temp_errors else 0.0
+        factor = sum(ratios) / len(ratios) if ratios else 1.0
+        return {
+            "temperature_bias_c": max(-3.0, min(3.0, temp_bias)),
+            "consumption_factor": max(0.8, min(1.2, factor)),
+        }
+
+    def _forecast_accuracy(self):
+        completed = [
+            item for item in self.history.get("forecast_predictions", {}).values()
+            if item.get("evaluated") and float(item.get("actual_kwh", 0)) > 0
+        ][-30:]
+        if not completed:
+            return {"accuracy_percent": None, "samples": 0, "mean_error_percent": None}
+        errors = [
+            abs(float(item["predicted_kwh"]) - float(item["actual_kwh"]))
+            / float(item["actual_kwh"]) * 100.0
+            for item in completed
+        ]
+        mean_error = sum(errors) / len(errors)
+        return {
+            "accuracy_percent": round(max(0.0, 100.0 - mean_error), 1),
+            "samples": len(errors),
+            "mean_error_percent": round(mean_error, 1),
+        }
 
     async def _async_forecast_mean_temperature(self, now):
         """Return the mean hourly outdoor temperature forecast for the next 24h."""

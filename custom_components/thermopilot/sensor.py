@@ -10,8 +10,9 @@ from .const import DOMAIN
 DEFAULT_ENABLED_SENSORS = {
     "estimated_room_warmup_minutes",
     "energy_today_kwh",
-    "forecast_electricity_next_24h_kwh",
-    "model_accuracy_30d",
+    "expected_electricity_today_kwh",
+    "expected_electricity_tomorrow_kwh",
+    "forecast_accuracy_30d",
     "model_status",
 }
 
@@ -29,13 +30,15 @@ SENSORS = [
     ("thermostat_active_count", "Aktive termostater", None, None, None),
     ("room_heat_demand_c", "Samlet temperaturunderskud i rum", "°C", None, "measurement"),
     ("estimated_room_warmup_minutes", "Estimeret opvarmningstid for rum", "min", "duration", "measurement"),
-    ("forecast_electricity_next_24h_kwh", "Forventet elforbrug næste 24 timer", "kWh", "energy", "measurement"),
+    ("expected_electricity_today_kwh", "Forventet elforbrug i dag", "kWh", "energy", "measurement"),
+    ("expected_electricity_tomorrow_kwh", "Forventet elforbrug i morgen", "kWh", "energy", "measurement"),
+    ("forecast_electricity_next_24h_kwh", "Forventet elforbrug næste 24 timer (intern)", "kWh", "energy", "measurement"),
     ("weather_dependent_electricity_today", "Vejrafhængigt elforbrug i dag", "kWh/døgn", None, "measurement"),
     ("estimated_total_electricity_today", "Estimeret samlet elforbrug i dag", "kWh/døgn", None, "measurement"),
     ("model_slope", "Modelkoefficient", "kWh pr. graddøgn", None, "measurement"),
     ("model_intercept", "Modelgrundlast", "kWh/døgn", None, "measurement"),
     ("model_days", "Dage i beregningsmodel", "dage", None, "measurement"),
-    ("model_accuracy_30d", "Prognosenøjagtighed – 30 dage", "%", None, "measurement"),
+    ("forecast_accuracy_30d", "Prognosenøjagtighed – 30 dage", "%", None, "measurement"),
     ("model_status", "Status for varmebehovsmodel", None, None, None),
 ]
 
@@ -102,21 +105,25 @@ class ThermoPilotSensor(CoordinatorEntity, SensorEntity):
                 "model_status": self.coordinator.data.get("model_status"),
                 "model_type": "Recency-weighted linear regression, 45-day half-life",
             }
-        if self.key == "forecast_electricity_next_24h_kwh":
+        if self.key in ("forecast_electricity_next_24h_kwh", "expected_electricity_today_kwh", "expected_electricity_tomorrow_kwh"):
             return {
-                "method": "Døgnmodellen evalueres med gennemsnittet af timeprognosens temperaturer for de næste 24 timer, når en vejrudsigt er valgt.",
+                "method": "Døgnmodellen evalueres med timeprognosen for den relevante lokale kalenderdag. Dagens prognose kombinerer målt temperatur indtil nu med prognosen for resten af dagen.",
                 "forecast_source": self.coordinator.data.get("forecast_source"),
                 "forecast_mean_temperature": self.coordinator.data.get("forecast_temperature_mean_24h"),
+                "temperature_bias_c": self.coordinator.data.get("forecast_temperature_bias_c"),
+                "consumption_correction_factor": self.coordinator.data.get("forecast_consumption_factor"),
+                "expected_today_includes_actual_so_far": True,
                 "limitation": "Hvis timeprognosen mangler eller har utilstrækkelig dækning, falder beregningen tilbage til den senest målte udetemperatur.",
                 "model_days": self.coordinator.data.get("model_days"),
                 "model_status": self.coordinator.data.get("model_status"),
             }
-        if self.key == "model_accuracy_30d":
+        if self.key == "forecast_accuracy_30d":
             return {
-                "samples": self.coordinator.data.get("model_accuracy_samples_30d"),
-                "mean_error_percent": self.coordinator.data.get("model_accuracy_mean_error_percent_30d"),
-                "method": "Gennemsnitlig daglig absolut procentafvigelse, beregnet med historisk backtest uden at træne på måldagen.",
-                "weather_note": "Bruger den målte gennemsnitlige udetemperatur for dagen. Måler derfor modellens forbrugsestimat isoleret fra fejl i vejrudsigten.",
+                "samples": self.coordinator.data.get("forecast_accuracy_samples_30d"),
+                "mean_error_percent": self.coordinator.data.get("forecast_accuracy_mean_error_percent_30d"),
+                "method": "Gennemsnitlig absolut procentafvigelse mellem gemt dagsprognose og faktisk døgnforbrug. Prognosen gemmes dagen før og evalueres, når Recorder har dagens faktiske forbrug.",
+                "learning": "Temperaturprognosefejl og forbrugsafvigelse bruges til gradvis korrektion. Korrektionerne begrænses for at undgå store udsving.",
+
             }
         if self.key == "energy_today_kwh":
             return {

@@ -2,7 +2,7 @@
 
 Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata og udvikling af en eksperimentel varmebehovsmodel.
 
-> **Udviklingsversion 0.2.0:** Denne version er kun til overvågning og test. Den styrer ikke varmepumpen.
+> **Udviklingsversion 0.3.0:** Denne version er kun til overvågning og test. Den styrer ikke varmepumpen.
 
 ## Installation via HACS
 
@@ -13,9 +13,9 @@ Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata 
 5. Genstart Home Assistant.
 6. Tilføj **ThermoPilot** under **Indstillinger → Enheder og tjenester → Tilføj integration**.
 
-## Funktioner i version 0.2.0
+## Funktioner i version 0.3.0
 
-- Valgfri vejrudsigt-entitet kan vælges og ændres i konfigurationen/options. Timeprognosen bruges til 24-timers forbrugsestimat.
+- Valgfri vejrudsigt-entitet kan vælges og ændres i konfigurationen/options. Timeprognosen bruges til separate kalenderdagsprognoser for i dag og i morgen. En daglig prognose gemmes, så den kan sammenlignes med det faktiske forbrug.
 
 - Læser en kumulativ energisensor i Wh, kWh eller MWh. Dagens forbrug beregnes som aktuel målerstand minus målerstanden ved lokal midnat fra Recorder. Effektmålinger i W/kW og ukendte enheder afvises.
 - Læser udetemperatur, fremløb og retur. Rumtemperaturer hentes automatisk fra de valgte climate-termostater.
@@ -24,20 +24,24 @@ Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata 
 - Beregner temperaturunderskud og lærer opvarmningshastighed pr. rum/kreds.
 - Bruger `hvac_action` når det findes, ellers temperaturforskellen, til at vurdere om rummet kalder på varme.
 - Estimerer resterende opvarmningstid ud fra hvert rums målte temperaturstigning.
-- Beregner en 30-dages modelnøjagtighed ved historisk backtest: hver dags forbrug forudsiges kun ud fra tidligere afsluttede dage.
-- Viser brugt energi i dag og en foreløbig prognose for elforbruget de næste 24 timer.
+- Viser forventet samlet elforbrug for i dag og i morgen ud fra den adaptive model og timebaseret vejrudsigt.
+- Gemmer morgendagens prognose og sammenligner den med det faktiske døgnforbrug, når dagen er afsluttet. De seneste prognosefejl bruges til en begrænset, gradvis korrektion af temperatur- og forbrugsprognosen.
+- Prognosenøjagtighed viser den gennemsnitlige absolutte afvigelse mellem gemte dagsprognoser og faktisk forbrug – ikke en backtest med kendt vejr.
+- Viser brugt energi i dag, forventet samlet forbrug i dag og forventet forbrug i morgen. 24-timers prognosen beholdes som intern hjælpeværdi.
 - Tomme valgfrie entitetsfelter og tomme telestat-/termostatlister håndteres ved lagring.
 - Importerer op til 10 dages detaljeret historik fra Home Assistant Recorder ved opstart og genopbygger daglige datapunkter. Importen erstatter også nyere dagsværdier, så fejlbehæftede resultater fra tidligere versioner kan korrigeres.
 - Gemmer kvalitetssikrede daglige datapunkter lokalt i Home Assistant; råmålinger forbliver i Recorder.
 - Efter mindst fem afsluttede dage tilpasser den en adaptiv, recency-vægtet model: samlet dagligt elforbrug = vejrafhængigt forbrug + grundlast. Nye dage vægtes højere, men målinger fra omtrent samme kalenderperiode i tidligere år får også ekstra sæsonvægt. Der gemmes op til 730 dage (ca. to år), så modellen kan genbruge erfaring fra samme årstid.
 
-## 24-timers prognose
+## Dagsprognoser og nøjagtighed
 
-Sensoren **Forventet elforbrug næste 24 timer** bruger den adaptive døgnmodel og den senest målte udetemperatur som proxy for gennemsnitstemperaturen i den kommende periode. Det er en foreløbig prognose og ikke en egentlig vejrprognosebaseret beregning. Vælg en vejrudsigt-entitet i ThermoPilot-konfigurationen. ThermoPilot henter dens timeprognose via Home Assistants `weather.get_forecasts` og bruger gennemsnitstemperaturen for de næste 24 timer. Hvis prognosen ikke kan hentes eller har færre end 12 timepunkter, falder den tilbage til senest målte udetemperatur. Forbruget omfatter samme typer elforbrug som den valgte energimåler, herunder eventuelt varmtvandsproduktion og elpatron.
+**Forventet elforbrug i dag** er et estimat af hele dagens samlede forbrug. Det kombinerer den målte gennemsnitlige udetemperatur indtil nu med timeprognosen for resten af dagen. Hvis der ikke er en brugbar vejrudsigt, bruges den senest målte udetemperatur som reserve.
 
-## Modelnøjagtighed
+**Forventet elforbrug i morgen** bruger gennemsnittet af timeprognosen for morgendagens lokale kalenderdag. Prognosen gemmes løbende for næste dag; den seneste prognose fra dagen før bliver dermed sammenligningsgrundlaget.
 
-Sensoren **Prognosenøjagtighed – 30 dage** viser 100 % minus den gennemsnitlige absolutte procentafvigelse på op til de seneste 30 dage, hvor modellen kunne lave en historisk prognose. Hver testdag holdes ude af træningsdata, så modellen ikke får lov at kende dagens faktiske forbrug på forhånd. Beregningen bruger dog dagens målte gennemsnitlige udetemperatur. Den måler derfor modellens evne til at forudsige elforbruget ved kendt vejr – ikke den samlede præcision inklusive vejrudsigten. Sensoren er tom, indtil der er tilstrækkeligt historisk datagrundlag til at lave backtests.
+**Prognosenøjagtighed – 30 dage** sammenligner gemte dagsprognoser med det faktiske døgnforbrug, når Recorder har importeret det afsluttede døgn. Den viser 100 % minus den gennemsnitlige absolutte procentafvigelse. Der vises først en værdi, når der findes afsluttede prognose/forbrug-par.
+
+ThermoPilot lærer gradvist af de seneste afsluttede dage. Den korrigerer både en vedvarende temperaturprognosefejl og en systematisk forskel mellem beregnet og faktisk elforbrug. Korrektionerne begrænses til ±3 °C og en forbrugsfaktor på 0,8–1,2, så enkelte usædvanlige dage ikke kan ændre prognosen voldsomt. Den interne 24-timers prognose beholdes, men er ikke aktiveret som standard.
 
 ## Vigtige begrænsninger
 
@@ -61,7 +65,7 @@ Sensorerne **Vejrafhængigt elforbrug i dag** og **Estimeret samlet elforbrug i 
 
 ## Sensorer
 
-Som standard aktiveres de brugerrettede sensorer: brugt energi i dag, estimeret opvarmningstid, forventet elforbrug næste 24 timer, 30-dages prognosenøjagtighed og modelstatus. Måle- og hjælpesensorer oprettes fortsat, men er deaktiveret som standard og kan aktiveres manuelt i entitetsindstillingerne.
+Som standard aktiveres de brugerrettede sensorer: brugt energi i dag, estimeret opvarmningstid, forventet elforbrug i dag og i morgen samt 30-dages prognosenøjagtighed og modelstatus. Måle- og hjælpesensorer oprettes fortsat, men er deaktiveret som standard og kan aktiveres manuelt i entitetsindstillingerne.
 
 - Samlet energimåler og samlet elforbrug i dag
 - Aktuel og gennemsnitlig udetemperatur
@@ -74,7 +78,7 @@ Som standard aktiveres de brugerrettede sensorer: brugt energi i dag, estimeret 
 
 ## Opdateringer
 
-Nye versioner udgives som GitHub Releases med versions-tags, f.eks. `v0.2.0`. Når en ny release er udgivet, kan HACS tilbyde den som opdatering. Se GitHub-repositoriet for versionshistorik og installationsvejledning.
+Nye versioner udgives som GitHub Releases med versions-tags, f.eks. `v0.3.0`. Når en ny release er udgivet, kan HACS tilbyde den som opdatering. Se GitHub-repositoriet for versionshistorik og installationsvejledning.
 
 ## Projekt
 

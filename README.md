@@ -2,7 +2,7 @@
 
 Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata og udvikling af en eksperimentel varmebehovsmodel.
 
-> **Udviklingsversion 0.3.0:** Denne version er kun til overvågning og test. Den styrer ikke varmepumpen.
+> **Udviklingsversion 0.3.1:** Denne version er kun til overvågning og test. Den styrer ikke varmepumpen.
 
 ## Installation via HACS
 
@@ -13,7 +13,7 @@ Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata 
 5. Genstart Home Assistant.
 6. Tilføj **ThermoPilot** under **Indstillinger → Enheder og tjenester → Tilføj integration**.
 
-## Funktioner i version 0.3.0
+## Funktioner i version 0.3.1
 
 - Valgfri vejrudsigt-entitet kan vælges og ændres i konfigurationen/options. Timeprognosen bruges til separate kalenderdagsprognoser for i dag og i morgen. En daglig prognose gemmes, så den kan sammenlignes med det faktiske forbrug.
 
@@ -27,6 +27,7 @@ Custom Home Assistant-integration til indsamling af varmepumpe- og bygningsdata 
 - Viser forventet samlet elforbrug for i dag og i morgen ud fra den adaptive model og timebaseret vejrudsigt.
 - Gemmer morgendagens prognose og sammenligner den med det faktiske døgnforbrug, når dagen er afsluttet. De seneste prognosefejl bruges til en begrænset, gradvis korrektion af temperatur- og forbrugsprognosen.
 - Prognosenøjagtighed viser den gennemsnitlige absolutte afvigelse mellem gemte dagsprognoser og faktisk forbrug – ikke en backtest med kendt vejr.
+- En deaktiveret diagnostisk sensor viser, om dagens og morgendagens prognose bruger timebaseret vejrudsigt eller fallback.
 - Viser brugt energi i dag, forventet samlet forbrug i dag og forventet forbrug i morgen. 24-timers prognosen beholdes som intern hjælpeværdi.
 - Tomme valgfrie entitetsfelter og tomme telestat-/termostatlister håndteres ved lagring.
 - Importerer op til 10 dages detaljeret historik fra Home Assistant Recorder ved opstart og genopbygger daglige datapunkter. Importen erstatter også nyere dagsværdier, så fejlbehæftede resultater fra tidligere versioner kan korrigeres.
@@ -65,6 +66,8 @@ Sensorerne **Vejrafhængigt elforbrug i dag** og **Estimeret samlet elforbrug i 
 
 ## Sensorer
 
+Den diagnostiske sensor **Datakilde for dagens prognose** er deaktiveret som standard. Aktivér den manuelt, hvis du vil se den aktuelle datakilde samt antal tilgængelige prognosetimer for i dag og i morgen.
+
 Som standard aktiveres de brugerrettede sensorer: brugt energi i dag, estimeret opvarmningstid, forventet elforbrug i dag og i morgen samt 30-dages prognosenøjagtighed og modelstatus. Måle- og hjælpesensorer oprettes fortsat, men er deaktiveret som standard og kan aktiveres manuelt i entitetsindstillingerne.
 
 - Samlet energimåler og samlet elforbrug i dag
@@ -78,7 +81,7 @@ Som standard aktiveres de brugerrettede sensorer: brugt energi i dag, estimeret 
 
 ## Opdateringer
 
-Nye versioner udgives som GitHub Releases med versions-tags, f.eks. `v0.3.0`. Når en ny release er udgivet, kan HACS tilbyde den som opdatering. Se GitHub-repositoriet for versionshistorik og installationsvejledning.
+Nye versioner udgives som GitHub Releases med versions-tags, f.eks. `v0.3.1`. Når en ny release er udgivet, kan HACS tilbyde den som opdatering. Se GitHub-repositoriet for versionshistorik og installationsvejledning.
 
 ## Projekt
 

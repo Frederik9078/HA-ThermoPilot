@@ -145,7 +145,14 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
         today_forecast_mean = self._forecast_day_mean(hourly, now.date(), now)
         from datetime import timedelta as _timedelta
         tomorrow_forecast_mean = self._forecast_day_mean(hourly, now.date() + _timedelta(days=1), now)
-        forecast_source = "weather_forecast" if hourly else "current_outdoor_temperature"
+        forecast_source = (
+            "Vejrudsigt" if today_forecast_mean is not None
+            else "Aktuel udetemperatur (fallback)"
+        )
+        tomorrow_forecast_source = (
+            "Vejrudsigt" if tomorrow_forecast_mean is not None
+            else "Ingen brugbar vejrudsigt"
+        )
 
         # Learn systematic forecast/consumption bias from completed day-ahead predictions.
         self._evaluate_saved_forecasts(days)
@@ -197,6 +204,17 @@ class ThermoPilotCoordinator(DataUpdateCoordinator):
             "forecast_temperature_bias_c": correction["temperature_bias_c"],
             "forecast_consumption_factor": correction["consumption_factor"],
             "forecast_source": forecast_source,
+            "forecast_source_status": forecast_source,
+            "tomorrow_forecast_source": tomorrow_forecast_source,
+            "today_forecast_hours": sum(
+                1 for timestamp, _ in hourly
+                if timestamp.date() == dt_util.as_local(now).date()
+                and timestamp >= dt_util.as_local(now)
+            ),
+            "tomorrow_forecast_hours": sum(
+                1 for timestamp, _ in hourly
+                if timestamp.date() == (dt_util.as_local(now).date() + _timedelta(days=1))
+            ),
             "outdoor_temperature": outdoor,
             "outdoor_average_today": outdoor_today,
             "indoor_average": indoor_avg,

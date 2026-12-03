@@ -39,6 +39,7 @@ SENSORS = [
     ("model_intercept", "Modelgrundlast", "kWh/døgn", None, "measurement"),
     ("model_days", "Dage i beregningsmodel", "dage", None, "measurement"),
     ("forecast_accuracy_30d", "Prognosenøjagtighed – 30 dage", "%", None, "measurement"),
+    ("forecast_source_status", "Datakilde for dagens prognose", None, None, None),
     ("model_status", "Status for varmebehovsmodel", None, None, None),
 ]
 
@@ -116,6 +117,14 @@ class ThermoPilotSensor(CoordinatorEntity, SensorEntity):
                 "limitation": "Hvis timeprognosen mangler eller har utilstrækkelig dækning, falder beregningen tilbage til den senest målte udetemperatur.",
                 "model_days": self.coordinator.data.get("model_days"),
                 "model_status": self.coordinator.data.get("model_status"),
+            }
+        if self.key == "forecast_source_status":
+            return {
+                "today_source": self.coordinator.data.get("forecast_source_status"),
+                "tomorrow_source": self.coordinator.data.get("tomorrow_forecast_source"),
+                "today_forecast_hours_available": self.coordinator.data.get("today_forecast_hours"),
+                "tomorrow_forecast_hours_available": self.coordinator.data.get("tomorrow_forecast_hours"),
+                "note": "Status viser datakilden, der faktisk blev brugt til dagens og morgendagens temperaturgrundlag.",
             }
         if self.key == "forecast_accuracy_30d":
             return {
